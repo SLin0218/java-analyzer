@@ -110,9 +110,9 @@ Download the archive for your platform from [**GitHub Releases**](https://github
 | :--- | :--- | :--- |
 | **Linux** | x86_64 | `java-analyzer-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | **Linux** | ARM64 (aarch64) | `java-analyzer-<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| **macOS** | Apple Silicon (M1/M2/M3/M4) | `java-analyzer-<version>-aarch64-apple-darwin.tar.gz` |
-| **macOS** | Intel (x86_64) | `java-analyzer-<version>-x86_64-apple-darwin.tar.gz` |
 | **Windows** | x86_64 | `java-analyzer-<version>-x86_64-pc-windows-msvc.zip` |
+
+> **macOS users**: Please build from source below (`cargo build --release -p ja-lsp`, takes ~1 min).
 
 Example (Linux / macOS):
 

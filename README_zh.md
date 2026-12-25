@@ -109,9 +109,9 @@
 | :--- | :--- | :--- |
 | **Linux** | x86_64 | `java-analyzer-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | **Linux** | ARM64 (aarch64) | `java-analyzer-<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| **macOS** | Apple Silicon (M1/M2/M3/M4) | `java-analyzer-<version>-aarch64-apple-darwin.tar.gz` |
-| **macOS** | Intel (x86_64) | `java-analyzer-<version>-x86_64-apple-darwin.tar.gz` |
 | **Windows** | x86_64 | `java-analyzer-<version>-x86_64-pc-windows-msvc.zip` |
+
+> **macOS 用户**：请使用下方源码编译方式安装（`cargo build --release -p ja-lsp`，约 1 分钟）。
 
 Linux / macOS 安装示例：
 
