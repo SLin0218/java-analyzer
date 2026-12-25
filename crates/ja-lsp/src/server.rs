@@ -29,6 +29,53 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 use tracing::{info, warn};
 
+fn merge_native_and_javac_diagnostics(
+    native: Vec<Diagnostic>,
+    javac: &[Diagnostic],
+    max_line: u32,
+    keep_native_errors: bool,
+) -> Vec<Diagnostic> {
+    let mut combined = Vec::new();
+    let mut deprecated_lines = std::collections::HashSet::new();
+    let mut native_error_lines = std::collections::HashSet::new();
+
+    for d in native {
+        let is_err = d.severity == Some(DiagnosticSeverity::ERROR);
+        if is_err && !keep_native_errors {
+            continue;
+        }
+        if is_err {
+            native_error_lines.insert(d.range.start.line);
+        }
+        if d.tags
+            .as_ref()
+            .is_some_and(|t| t.contains(&DiagnosticTag::DEPRECATED))
+        {
+            deprecated_lines.insert(d.range.start.line);
+        }
+        combined.push(d);
+    }
+
+    for jd in javac {
+        if jd.range.start.line >= max_line {
+            continue;
+        }
+        let is_dep = jd
+            .tags
+            .as_ref()
+            .is_some_and(|t| t.contains(&DiagnosticTag::DEPRECATED));
+        if is_dep && deprecated_lines.contains(&jd.range.start.line) {
+            continue;
+        }
+        if keep_native_errors && native_error_lines.contains(&jd.range.start.line) {
+            continue;
+        }
+        combined.push(jd.clone());
+    }
+
+    combined
+}
+
 pub struct JavaAnalyzerServer {
     client: Client,
     vfs: Arc<Vfs>,
@@ -39,6 +86,7 @@ pub struct JavaAnalyzerServer {
     javac: Arc<RwLock<Option<Arc<JavacService>>>>,
     client_supports_progress: Arc<std::sync::atomic::AtomicBool>,
     file_mtimes: Arc<RwLock<HashMap<PathBuf, std::time::SystemTime>>>,
+    last_javac_diags: Arc<RwLock<HashMap<PathBuf, Vec<Diagnostic>>>>,
 }
 
 impl JavaAnalyzerServer {
@@ -53,6 +101,7 @@ impl JavaAnalyzerServer {
             javac: Arc::new(RwLock::new(None)),
             client_supports_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             file_mtimes: Arc::new(RwLock::new(HashMap::new())),
+            last_javac_diags: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -82,13 +131,23 @@ impl JavaAnalyzerServer {
 
     async fn publish_native_diagnostics(&self, uri: Url, path: &Path, text: &str, stub: &FileStub) {
         let tree = parse_java(text);
-        let diags: Vec<Diagnostic> =
+        let native: Vec<Diagnostic> =
             compute_native_diagnostics_with_index(Some(&self.index), stub, text, tree.as_ref())
                 .into_iter()
                 .map(to_lsp_native_diag)
                 .collect();
+        // Preserve in-bounds cached `javac` diagnostics during the 400ms edit debounce window
+        // so compiler errors/warnings do not flicker on every keystroke.
+        let cached_javac = self
+            .last_javac_diags
+            .read()
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        let max_line = text.lines().count().max(1) as u32;
+        let combined = merge_native_and_javac_diagnostics(native, &cached_javac, max_line, true);
         let version = self.vfs.get(path).map(|d| d.version);
-        self.client.publish_diagnostics(uri, diags, version).await;
+        self.client.publish_diagnostics(uri, combined, version).await;
     }
 
     async fn run_javac_diagnostics_for_file(&self, uri: Url, path: PathBuf, use_overlays: bool) {
@@ -126,38 +185,32 @@ impl JavaAnalyzerServer {
             return;
         }
 
-        let mut combined = Vec::new();
-        let mut deprecated_lines = std::collections::HashSet::new();
-        if let (Some(doc), Some(stub)) = (self.vfs.get_or_read(&path), self.index.get_file(&path)) {
-            let tree = parse_java(&doc.text);
-            for d in compute_native_diagnostics_with_index(
-                Some(&self.index),
-                &stub,
-                &doc.text,
-                tree.as_ref(),
-            ) {
-                // Keep unused-import & deprecation warnings alongside javac diagnostics
-                if matches!(d.severity, ja_analysis::NativeSeverity::Warning) {
-                    if d.tags.contains(&ja_analysis::NativeDiagnosticTag::Deprecated) {
-                        deprecated_lines.insert(d.range.start.line);
-                    }
-                    combined.push(to_lsp_native_diag(d));
-                }
-            }
-        }
-        if let Some(jdiags) = map.get(&path) {
-            for jd in jdiags {
-                let lsp_d = to_lsp_javac_diag(jd.clone());
-                let is_dep = lsp_d
-                    .tags
-                    .as_ref()
-                    .is_some_and(|t| t.contains(&DiagnosticTag::DEPRECATED));
-                if is_dep && deprecated_lines.contains(&lsp_d.range.start.line) {
-                    continue;
-                }
-                combined.push(lsp_d);
-            }
-        }
+        let fresh_javac: Vec<Diagnostic> = map
+            .get(&path)
+            .map(|v| v.iter().cloned().map(to_lsp_javac_diag).collect())
+            .unwrap_or_default();
+        self.last_javac_diags
+            .write()
+            .insert(path.clone(), fresh_javac.clone());
+
+        let (native, max_line) =
+            if let (Some(doc), Some(stub)) = (self.vfs.get_or_read(&path), self.index.get_file(&path)) {
+                let tree = parse_java(&doc.text);
+                let n = compute_native_diagnostics_with_index(
+                    Some(&self.index),
+                    &stub,
+                    &doc.text,
+                    tree.as_ref(),
+                )
+                .into_iter()
+                .map(to_lsp_native_diag)
+                .collect();
+                (n, doc.text.lines().count().max(1) as u32)
+            } else {
+                (Vec::new(), u32::MAX)
+            };
+
+        let combined = merge_native_and_javac_diagnostics(native, &fresh_javac, max_line, false);
         let version = self.vfs.get(&path).map(|d| d.version);
         self.client.publish_diagnostics(uri, combined, version).await;
     }
@@ -177,6 +230,7 @@ impl JavaAnalyzerServer {
         let vfs = self.vfs.clone();
         let index = self.index.clone();
         let client = self.client.clone();
+        let last_javac_diags = self.last_javac_diags.clone();
 
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -200,37 +254,33 @@ impl JavaAnalyzerServer {
             if vfs.revision() != target_rev {
                 return;
             }
-            let mut combined = Vec::new();
-            let mut deprecated_lines = std::collections::HashSet::new();
-            if let (Some(doc), Some(stub)) = (vfs.get_or_read(&path), index.get_file(&path)) {
-                let tree = parse_java(&doc.text);
-                for d in compute_native_diagnostics_with_index(
-                    Some(&index),
-                    &stub,
-                    &doc.text,
-                    tree.as_ref(),
-                ) {
-                    if matches!(d.severity, ja_analysis::NativeSeverity::Warning) {
-                        if d.tags.contains(&ja_analysis::NativeDiagnosticTag::Deprecated) {
-                            deprecated_lines.insert(d.range.start.line);
-                        }
-                        combined.push(to_lsp_native_diag(d));
-                    }
-                }
-            }
-            if let Some(jdiags) = map.get(&path) {
-                for jd in jdiags {
-                    let lsp_d = to_lsp_javac_diag(jd.clone());
-                    let is_dep = lsp_d
-                        .tags
-                        .as_ref()
-                        .is_some_and(|t| t.contains(&DiagnosticTag::DEPRECATED));
-                    if is_dep && deprecated_lines.contains(&lsp_d.range.start.line) {
-                        continue;
-                    }
-                    combined.push(lsp_d);
-                }
-            }
+            let fresh_javac: Vec<Diagnostic> = map
+                .get(&path)
+                .map(|v| v.iter().cloned().map(to_lsp_javac_diag).collect())
+                .unwrap_or_default();
+            last_javac_diags
+                .write()
+                .insert(path.clone(), fresh_javac.clone());
+
+            let (native, max_line) =
+                if let (Some(doc), Some(stub)) = (vfs.get_or_read(&path), index.get_file(&path)) {
+                    let tree = parse_java(&doc.text);
+                    let n = compute_native_diagnostics_with_index(
+                        Some(&index),
+                        &stub,
+                        &doc.text,
+                        tree.as_ref(),
+                    )
+                    .into_iter()
+                    .map(to_lsp_native_diag)
+                    .collect();
+                    (n, doc.text.lines().count().max(1) as u32)
+                } else {
+                    (Vec::new(), u32::MAX)
+                };
+
+            let combined =
+                merge_native_and_javac_diagnostics(native, &fresh_javac, max_line, false);
             let version = vfs.get(&path).map(|d| d.version);
             client.publish_diagnostics(uri, combined, version).await;
         });
@@ -263,6 +313,7 @@ impl JavaAnalyzerServer {
         let client = self.client.clone();
         let vfs = self.vfs.clone();
         let index = self.index.clone();
+        let last_javac_diags = self.last_javac_diags.clone();
         let project_slot = self.project.clone();
         let init_cfg = self.init_config.read().clone();
         let javac_slot = self.javac.clone();
@@ -495,13 +546,18 @@ impl JavaAnalyzerServer {
                     .await;
             }
 
-            // Refresh native diagnostics (including cross-file `@Deprecated` warnings) for
-            // documents opened before background workspace/JAR indexing completed.
-            for open_path in vfs.open_paths() {
+            // Refresh native + javac diagnostics for documents opened before background indexing completed.
+            let open_java_paths: Vec<PathBuf> = vfs
+                .open_paths()
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|e| e == "java"))
+                .collect();
+
+            for open_path in &open_java_paths {
                 if let (Some(uri), Some(doc), Some(stub)) = (
-                    path_to_uri(&open_path),
-                    vfs.get(&open_path),
-                    index.get_file(&open_path),
+                    path_to_uri(open_path),
+                    vfs.get(open_path),
+                    index.get_file(open_path),
                 ) {
                     let tree = parse_java(&doc.text);
                     let diags: Vec<Diagnostic> = compute_native_diagnostics_with_index(
@@ -516,6 +572,63 @@ impl JavaAnalyzerServer {
                     client
                         .publish_diagnostics(uri, diags, Some(doc.version))
                         .await;
+                }
+            }
+
+            if !open_java_paths.is_empty()
+                && model.config.enable_javac_diagnostics
+                && model.config.enable_live_javac
+            {
+                let javac_opt = javac_slot.read().clone();
+                if let Some(javac) = javac_opt {
+                    let mut overlays = HashMap::new();
+                    for p in &open_java_paths {
+                        if let Some(doc) = vfs.get(p) {
+                            overlays.insert(p.clone(), (*doc.text).clone());
+                        }
+                    }
+                    if let Ok(map) = javac
+                        .check_files_with_overlays(&model, &open_java_paths, &overlays)
+                        .await
+                    {
+                        for open_path in &open_java_paths {
+                            let Some(uri) = path_to_uri(open_path) else {
+                                continue;
+                            };
+                            let fresh_javac: Vec<Diagnostic> = map
+                                .get(open_path)
+                                .map(|v| v.iter().cloned().map(to_lsp_javac_diag).collect())
+                                .unwrap_or_default();
+                            last_javac_diags
+                                .write()
+                                .insert(open_path.clone(), fresh_javac.clone());
+                            if let (Some(doc), Some(stub)) =
+                                (vfs.get(open_path), index.get_file(open_path))
+                            {
+                                let tree = parse_java(&doc.text);
+                                let native: Vec<Diagnostic> =
+                                    compute_native_diagnostics_with_index(
+                                        Some(&index),
+                                        &stub,
+                                        &doc.text,
+                                        tree.as_ref(),
+                                    )
+                                    .into_iter()
+                                    .map(to_lsp_native_diag)
+                                    .collect();
+                                let max_line = doc.text.lines().count().max(1) as u32;
+                                let combined = merge_native_and_javac_diagnostics(
+                                    native,
+                                    &fresh_javac,
+                                    max_line,
+                                    false,
+                                );
+                                client
+                                    .publish_diagnostics(uri, combined, Some(doc.version))
+                                    .await;
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -963,8 +1076,11 @@ impl LanguageServer for JavaAnalyzerServer {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        if let Some(path) = uri_to_path(&params.text_document.uri) {
+        let uri = params.text_document.uri;
+        if let Some(path) = uri_to_path(&uri) {
             self.vfs.close_document(&path);
+            self.last_javac_diags.write().remove(&path);
+            self.client.publish_diagnostics(uri, Vec::new(), None).await;
         }
     }
 
