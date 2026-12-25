@@ -309,6 +309,48 @@ public class RefactorDemo implements Repository<User, Long> {
     assert!(diags.iter().any(|d| d.message.contains("Unused import")
         && d.tags.contains(&NativeDiagnosticTag::Unnecessary)));
 
+    // 2a. Unused import detection ignores comments & string literals, keeps Javadoc @link, flags java.lang & same-pkg redundant imports
+    let imp_code = r#"package com.demo;
+
+import java.util.ArrayList;
+import java.util.LinkedList;
+import java.util.HashMap;
+import java.lang.String;
+import com.demo.SamePkgHelper;
+
+/**
+ * See {@link HashMap} for details.
+ */
+public class ImportCheck {
+    // ArrayList was used before
+    String s = "LinkedList";
+}
+"#;
+    let imp_path = PathBuf::from("/ws/src/main/java/com/demo/ImportCheck.java");
+    let imp_tree = parse_java(imp_code).unwrap();
+    let imp_stub = extract_file_stub(&imp_path, imp_code, &imp_tree, true);
+    let imp_diags = compute_native_diagnostics_with_index(None, &imp_stub, imp_code, Some(&imp_tree));
+    assert!(
+        imp_diags.iter().any(|d| d.message.contains("ArrayList") && d.tags.contains(&NativeDiagnosticTag::Unnecessary)),
+        "comment mention should NOT mark ArrayList as used: {imp_diags:?}"
+    );
+    assert!(
+        imp_diags.iter().any(|d| d.message.contains("LinkedList") && d.tags.contains(&NativeDiagnosticTag::Unnecessary)),
+        "string literal mention should NOT mark LinkedList as used: {imp_diags:?}"
+    );
+    assert!(
+        !imp_diags.iter().any(|d| d.message.contains("HashMap")),
+        "Javadoc @link should keep HashMap marked as used: {imp_diags:?}"
+    );
+    assert!(
+        imp_diags.iter().any(|d| d.message.contains("Redundant import `java.lang.String`")),
+        "java.lang.String should be flagged redundant: {imp_diags:?}"
+    );
+    assert!(
+        imp_diags.iter().any(|d| d.message.contains("Redundant import `com.demo.SamePkgHelper`")),
+        "same-package import should be flagged redundant: {imp_diags:?}"
+    );
+
     // 2b. Native diagnostics with index catches `@Deprecated` class usage immediately
     let dep_iface_path = PathBuf::from("/ws/src/main/java/com/demo/OldService.java");
     let dep_iface_code = "package com.demo;\n@Deprecated\npublic interface OldService {\n    @Deprecated\n    void oldRun();\n}\n";

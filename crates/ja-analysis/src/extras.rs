@@ -75,28 +75,18 @@ pub fn compute_native_diagnostics_with_index(
         });
     }
 
-    // 2. Unused & duplicate explicit imports (tagged `Unnecessary` so editors dim/fade them)
-    if !file.imports.is_empty() {
-        let first_imp = file.imports.first().unwrap().range.start.line;
-        let last_imp = file.imports.last().unwrap().range.end.line;
-        let pkg_line = file.package_range.map(|r| (r.start.line, r.end.line));
-        let mut used = HashSet::new();
-        for (idx_line, line_text) in src.lines().enumerate() {
-            let ln = idx_line as u32;
-            if ln >= first_imp && ln <= last_imp {
-                continue;
-            }
-            if let Some((ps, pe)) = pkg_line {
-                if ln >= ps && ln <= pe {
-                    continue;
-                }
-            }
-            for tok in line_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
-                if !tok.is_empty() {
-                    used.insert(tok);
-                }
-            }
+    let owned_tree;
+    let tree_ref = match tree {
+        Some(t) => Some(t),
+        None => {
+            owned_tree = parse_java(src);
+            owned_tree.as_ref()
         }
+    };
+
+    // 2. Unused, duplicate & redundant explicit imports (tagged `Unnecessary` so editors dim/fade them)
+    if !file.imports.is_empty() {
+        let used = collect_used_import_identifiers(src, file, tree_ref);
         let mut seen_imports: HashSet<(&str, bool, bool)> = HashSet::new();
         for imp in &file.imports {
             let key = (imp.path.as_str(), imp.is_static, imp.is_wildcard);
@@ -109,6 +99,30 @@ pub fn compute_native_diagnostics_with_index(
                     tags: vec![NativeDiagnosticTag::Unnecessary],
                 });
                 continue;
+            }
+            if !imp.is_static && !imp.is_wildcard {
+                if let Some((pkg_part, _simple)) = imp.path.rsplit_once('.') {
+                    if pkg_part == "java.lang" {
+                        diags.push(NativeDiagnostic {
+                            range: imp.range,
+                            severity: NativeSeverity::Warning,
+                            message: format!("Redundant import `{}` (already in java.lang)", imp.path),
+                            source: "java-analyzer",
+                            tags: vec![NativeDiagnosticTag::Unnecessary],
+                        });
+                        continue;
+                    }
+                    if file.package.as_deref() == Some(pkg_part) {
+                        diags.push(NativeDiagnostic {
+                            range: imp.range,
+                            severity: NativeSeverity::Warning,
+                            message: format!("Redundant import `{}` (same package)", imp.path),
+                            source: "java-analyzer",
+                            tags: vec![NativeDiagnosticTag::Unnecessary],
+                        });
+                        continue;
+                    }
+                }
             }
             if !imp.is_wildcard {
                 if let Some(simple) = imp.path.rsplit('.').next() {
@@ -128,20 +142,98 @@ pub fn compute_native_diagnostics_with_index(
 
     // 3. Instant native `@Deprecated` type / method / field usage checks (tagged `Deprecated`)
     if let Some(index) = index {
-        let owned_tree;
-        let tree_ref = match tree {
-            Some(t) => Some(t),
-            None => {
-                owned_tree = parse_java(src);
-                owned_tree.as_ref()
-            }
-        };
         if let Some(t) = tree_ref {
             collect_deprecation_diagnostics(index, file, src, t, &mut diags);
         }
     }
 
     diags
+}
+
+/// Collect identifiers referenced in code & Javadoc `@link`/`@see`/`@throws` tags,
+/// ignoring normal comments, string literals, `package`, and `import` declarations.
+fn collect_used_import_identifiers(
+    src: &str,
+    file: &FileStub,
+    tree: Option<&Tree>,
+) -> HashSet<String> {
+    let mut used = HashSet::new();
+    let Some(tree) = tree else {
+        // Fallback when no CST is available
+        let first_imp = file.imports.first().map(|i| i.range.start.line).unwrap_or(0);
+        let last_imp = file.imports.last().map(|i| i.range.end.line).unwrap_or(0);
+        for (idx_line, line_text) in src.lines().enumerate() {
+            let ln = idx_line as u32;
+            if ln >= first_imp && ln <= last_imp {
+                continue;
+            }
+            for tok in line_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
+                if !tok.is_empty() {
+                    used.insert(tok.to_string());
+                }
+            }
+        }
+        return used;
+    };
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_declaration"
+            | "package_declaration"
+            | "line_comment"
+            | "string_literal"
+            | "text_block"
+            | "character_literal" => continue,
+            "block_comment" => {
+                if let Ok(text) = node.utf8_text(src.as_bytes()) {
+                    if text.starts_with("/**") {
+                        extract_javadoc_referenced_types(text, &mut used);
+                    }
+                }
+                continue;
+            }
+            "identifier" | "type_identifier" => {
+                if let Ok(tok) = node.utf8_text(src.as_bytes()) {
+                    if !tok.is_empty() {
+                        used.insert(tok.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        for i in (0..node.child_count()).rev() {
+            if let Some(ch) = node.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+    used
+}
+
+fn extract_javadoc_referenced_types(javadoc: &str, out: &mut HashSet<String>) {
+    // Capture type names referenced in `@see Type`, `@throws Type`, `@exception Type`,
+    // `{@link Type#member}`, `{@linkplain Type}`, `{@value Type#CONST}`
+    for tag in ["@linkplain", "@link", "@see", "@throws", "@exception", "@value"] {
+        let mut rest = javadoc;
+        while let Some(pos) = rest.find(tag) {
+            let after = &rest[pos + tag.len()..];
+            // Ensure tag boundary (followed by whitespace)
+            if after.chars().next().is_some_and(|c| c.is_whitespace()) {
+                let trimmed = after.trim_start();
+                let target: String = trimmed
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+                    .collect();
+                if let Some(simple) = target.rsplit('.').next() {
+                    if !simple.is_empty() {
+                        out.insert(simple.to_string());
+                    }
+                }
+            }
+            rest = after;
+        }
+    }
 }
 
 fn collect_deprecation_diagnostics(
