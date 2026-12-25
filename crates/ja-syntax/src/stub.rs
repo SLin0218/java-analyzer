@@ -268,16 +268,31 @@ fn collect_errors_and_identifiers(
                 range: node_range(node, src, idx),
             });
         } else if node.is_error() {
-            let snippet = node_text(node, src);
-            let preview = if snippet.len() > 32 {
-                format!("{}...", &snippet[..32])
-            } else {
-                snippet.to_string()
-            };
-            errors.push(SyntaxDiagnostic {
-                message: format!("Syntax error near `{}`", preview.replace('\n', " ")),
-                range: node_range(node, src, idx),
-            });
+            // If this ERROR node wraps nested ERROR/MISSING nodes, skip the giant outer wrapper
+            // so we only highlight the innermost precise syntax error.
+            let has_inner_error = has_nested_error_child(node);
+            if !has_inner_error {
+                let snippet = node_text(node, src);
+                let mut preview: String = snippet.chars().take(32).collect();
+                if snippet.chars().count() > 32 {
+                    preview.push_str("...");
+                }
+                let mut range = node_range(node, src, idx);
+                // Narrow oversized multi-line ERROR spans (e.g. incomplete `obj.` swallowing a whole class)
+                // to the first line so the editor doesn't underline hundreds of valid lines.
+                if range.end.line > range.start.line {
+                    let line_text = idx.line_text(src, range.start.line);
+                    let line_end_col = line_text.encode_utf16().count() as u32;
+                    range.end = ja_vfs::LineCol {
+                        line: range.start.line,
+                        col: line_end_col.max(range.start.col.saturating_add(1)),
+                    };
+                }
+                errors.push(SyntaxDiagnostic {
+                    message: format!("Syntax error near `{}`", preview.replace('\n', " ")),
+                    range,
+                });
+            }
         }
 
         if matches!(node.kind(), "identifier" | "type_identifier") {
@@ -294,6 +309,28 @@ fn collect_errors_and_identifiers(
             }
         }
     }
+}
+
+fn has_nested_error_child(node: Node<'_>) -> bool {
+    let mut stack = Vec::new();
+    for i in 0..node.child_count() {
+        if let Some(ch) = node.child(i) {
+            stack.push(ch);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        if cur.has_error() {
+            for i in 0..cur.child_count() {
+                if let Some(ch) = cur.child(i) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn extract_import(node: Node<'_>, src: &str, idx: &LineIndex) -> Option<ImportStub> {
@@ -1123,5 +1160,27 @@ public class User {
         assert_eq!(builder.fqn, "com.example.User.UserBuilder");
         assert!(builder.methods.iter().any(|m| m.name == "name"));
         assert!(builder.methods.iter().any(|m| m.name == "build"));
+    }
+
+    #[test]
+    fn test_syntax_error_with_chinese_utf8_and_multiline_narrowing() {
+        let code = r#"package com.example;
+public class Demo {
+    void f() {
+        String msg = "这是一段很长的中文异常提示信息用于测试字节切片不会崩溃"
+        int x = (1 + ;
+        int y = 2;
+    }
+}
+"#;
+        let tree = parse_java(code).unwrap();
+        let stub = extract_file_stub(&PathBuf::from("Demo.java"), code, &tree, true);
+        assert!(!stub.syntax_errors.is_empty());
+        for err in &stub.syntax_errors {
+            assert_eq!(
+                err.range.start.line, err.range.end.line,
+                "multi-line ERROR span should be narrowed to a single line: {err:?}"
+            );
+        }
     }
 }
