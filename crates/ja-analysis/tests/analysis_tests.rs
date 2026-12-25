@@ -1,6 +1,7 @@
 use ja_analysis::{
     call_hierarchy_incoming, compute_code_actions, compute_completions, compute_hover,
-    compute_inlay_hints, compute_native_diagnostics, compute_semantic_tokens,
+    compute_inlay_hints, compute_native_diagnostics, compute_native_diagnostics_with_index,
+    compute_semantic_tokens,
     compute_signature_help, find_references, goto_definition, goto_implementation, rename_symbol,
     type_hierarchy_subtypes, type_hierarchy_supertypes, NativeDiagnosticTag,
 };
@@ -307,6 +308,35 @@ public class RefactorDemo implements Repository<User, Long> {
     let diags = compute_native_diagnostics(&stub, code);
     assert!(diags.iter().any(|d| d.message.contains("Unused import")
         && d.tags.contains(&NativeDiagnosticTag::Unnecessary)));
+
+    // 2b. Native diagnostics with index catches `@Deprecated` class usage immediately
+    let dep_iface_path = PathBuf::from("/ws/src/main/java/com/demo/OldService.java");
+    let dep_iface_code = "package com.demo;\n@Deprecated\npublic interface OldService {\n    @Deprecated\n    void oldRun();\n}\n";
+    let dep_iface_tree = parse_java(dep_iface_code).unwrap();
+    index.update_file(extract_file_stub(&dep_iface_path, dep_iface_code, &dep_iface_tree, true));
+
+    let dep_use_path = PathBuf::from("/ws/src/main/java/com/demo/UseOld.java");
+    let dep_use_code = "package com.demo;\npublic class UseOld {\n    private OldService oldService;\n    void f() { oldService.oldRun(); }\n}\n";
+    let dep_use_tree = parse_java(dep_use_code).unwrap();
+    let dep_use_stub = extract_file_stub(&dep_use_path, dep_use_code, &dep_use_tree, true);
+    let dep_diags = compute_native_diagnostics_with_index(
+        Some(&index),
+        &dep_use_stub,
+        dep_use_code,
+        Some(&dep_use_tree),
+    );
+    assert!(
+        dep_diags.iter().any(|d| d.range.start.line == 2
+            && d.message.contains("OldService")
+            && d.tags.contains(&NativeDiagnosticTag::Deprecated)),
+        "expected @Deprecated class diagnostic on field type: {dep_diags:?}"
+    );
+    assert!(
+        dep_diags.iter().any(|d| d.range.start.line == 3
+            && d.message.contains("oldRun")
+            && d.tags.contains(&NativeDiagnosticTag::Deprecated)),
+        "expected @Deprecated method diagnostic on call: {dep_diags:?}"
+    );
 
     // 3. Code Actions on `Map` (line 16 col 9): offers `Import 'java.util.Map'`, `Organize Imports`, `Implement 2 missing method(s)`
     let actions = compute_code_actions(

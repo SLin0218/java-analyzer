@@ -6,11 +6,11 @@
 use crate::convert::*;
 use ja_analysis::{
     call_hierarchy_incoming, call_hierarchy_outgoing, compute_code_actions, compute_completions,
-    compute_hover, compute_inlay_hints, compute_native_diagnostics, compute_semantic_tokens,
-    compute_signature_help, find_references, format_java_document, format_java_range,
-    goto_declaration, goto_definition, goto_implementation, goto_mybatis_java_from_xml,
-    goto_type_definition, prepare_rename, rename_symbol, type_hierarchy_subtypes,
-    type_hierarchy_supertypes, FormatOptions,
+    compute_hover, compute_inlay_hints, compute_native_diagnostics_with_index,
+    compute_semantic_tokens, compute_signature_help, find_references, format_java_document,
+    format_java_range, goto_declaration, goto_definition, goto_implementation,
+    goto_mybatis_java_from_xml, goto_type_definition, prepare_rename, rename_symbol,
+    type_hierarchy_subtypes, type_hierarchy_supertypes, FormatOptions,
 };
 use ja_bytecode::parse_class_dir;
 use ja_index::{load_or_index_archive, load_or_index_jmods, parse_mybatis_xml, WorkspaceIndex};
@@ -81,10 +81,12 @@ impl JavaAnalyzerServer {
     }
 
     async fn publish_native_diagnostics(&self, uri: Url, path: &Path, text: &str, stub: &FileStub) {
-        let diags: Vec<Diagnostic> = compute_native_diagnostics(stub, text)
-            .into_iter()
-            .map(to_lsp_native_diag)
-            .collect();
+        let tree = parse_java(text);
+        let diags: Vec<Diagnostic> =
+            compute_native_diagnostics_with_index(Some(&self.index), stub, text, tree.as_ref())
+                .into_iter()
+                .map(to_lsp_native_diag)
+                .collect();
         let version = self.vfs.get(path).map(|d| d.version);
         self.client.publish_diagnostics(uri, diags, version).await;
     }
@@ -125,16 +127,36 @@ impl JavaAnalyzerServer {
         }
 
         let mut combined = Vec::new();
+        let mut deprecated_lines = std::collections::HashSet::new();
         if let (Some(doc), Some(stub)) = (self.vfs.get_or_read(&path), self.index.get_file(&path)) {
-            for d in compute_native_diagnostics(&stub, &doc.text) {
-                // Keep unused-import warnings alongside javac diagnostics
+            let tree = parse_java(&doc.text);
+            for d in compute_native_diagnostics_with_index(
+                Some(&self.index),
+                &stub,
+                &doc.text,
+                tree.as_ref(),
+            ) {
+                // Keep unused-import & deprecation warnings alongside javac diagnostics
                 if matches!(d.severity, ja_analysis::NativeSeverity::Warning) {
+                    if d.tags.contains(&ja_analysis::NativeDiagnosticTag::Deprecated) {
+                        deprecated_lines.insert(d.range.start.line);
+                    }
                     combined.push(to_lsp_native_diag(d));
                 }
             }
         }
         if let Some(jdiags) = map.get(&path) {
-            combined.extend(jdiags.iter().cloned().map(to_lsp_javac_diag));
+            for jd in jdiags {
+                let lsp_d = to_lsp_javac_diag(jd.clone());
+                let is_dep = lsp_d
+                    .tags
+                    .as_ref()
+                    .is_some_and(|t| t.contains(&DiagnosticTag::DEPRECATED));
+                if is_dep && deprecated_lines.contains(&lsp_d.range.start.line) {
+                    continue;
+                }
+                combined.push(lsp_d);
+            }
         }
         let version = self.vfs.get(&path).map(|d| d.version);
         self.client.publish_diagnostics(uri, combined, version).await;
@@ -179,15 +201,35 @@ impl JavaAnalyzerServer {
                 return;
             }
             let mut combined = Vec::new();
+            let mut deprecated_lines = std::collections::HashSet::new();
             if let (Some(doc), Some(stub)) = (vfs.get_or_read(&path), index.get_file(&path)) {
-                for d in compute_native_diagnostics(&stub, &doc.text) {
+                let tree = parse_java(&doc.text);
+                for d in compute_native_diagnostics_with_index(
+                    Some(&index),
+                    &stub,
+                    &doc.text,
+                    tree.as_ref(),
+                ) {
                     if matches!(d.severity, ja_analysis::NativeSeverity::Warning) {
+                        if d.tags.contains(&ja_analysis::NativeDiagnosticTag::Deprecated) {
+                            deprecated_lines.insert(d.range.start.line);
+                        }
                         combined.push(to_lsp_native_diag(d));
                     }
                 }
             }
             if let Some(jdiags) = map.get(&path) {
-                combined.extend(jdiags.iter().cloned().map(to_lsp_javac_diag));
+                for jd in jdiags {
+                    let lsp_d = to_lsp_javac_diag(jd.clone());
+                    let is_dep = lsp_d
+                        .tags
+                        .as_ref()
+                        .is_some_and(|t| t.contains(&DiagnosticTag::DEPRECATED));
+                    if is_dep && deprecated_lines.contains(&lsp_d.range.start.line) {
+                        continue;
+                    }
+                    combined.push(lsp_d);
+                }
             }
             let version = vfs.get(&path).map(|d| d.version);
             client.publish_diagnostics(uri, combined, version).await;
@@ -451,6 +493,30 @@ impl JavaAnalyzerServer {
                         )),
                     })
                     .await;
+            }
+
+            // Refresh native diagnostics (including cross-file `@Deprecated` warnings) for
+            // documents opened before background workspace/JAR indexing completed.
+            for open_path in vfs.open_paths() {
+                if let (Some(uri), Some(doc), Some(stub)) = (
+                    path_to_uri(&open_path),
+                    vfs.get(&open_path),
+                    index.get_file(&open_path),
+                ) {
+                    let tree = parse_java(&doc.text);
+                    let diags: Vec<Diagnostic> = compute_native_diagnostics_with_index(
+                        Some(&index),
+                        &stub,
+                        &doc.text,
+                        tree.as_ref(),
+                    )
+                    .into_iter()
+                    .map(to_lsp_native_diag)
+                    .collect();
+                    client
+                        .publish_diagnostics(uri, diags, Some(doc.version))
+                        .await;
+                }
             }
         });
     }
@@ -835,8 +901,9 @@ impl LanguageServer for JavaAnalyzerServer {
             .vfs
             .open_document(path.clone(), params.text_document.text, params.text_document.version);
         if let Some(stub) = self.reindex_document(&path, &doc.text) {
-            self.publish_native_diagnostics(uri, &path, &doc.text, &stub)
+            self.publish_native_diagnostics(uri.clone(), &path, &doc.text, &stub)
                 .await;
+            self.schedule_live_javac_diagnostics(uri, path);
         }
     }
 

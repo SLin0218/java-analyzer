@@ -8,8 +8,9 @@ use ja_bytecode::ClassKind;
 use ja_index::WorkspaceIndex;
 use ja_syntax::{parse_java, ClassStub, FileStub};
 use ja_vfs::{LineCol, LineIndex, TextRange, Vfs};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,31 @@ pub struct NativeDiagnostic {
 
 /// Fast (< 5ms) native diagnostics: syntax errors + unused/duplicate imports.
 pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagnostic> {
+    compute_native_diagnostics_with_index(None, file, src, None)
+}
+
+fn has_deprecated_annotation(anns: &[ja_syntax::AnnotationStub], javadoc: Option<&str>) -> bool {
+    if anns
+        .iter()
+        .any(|a| a.simple_name == "Deprecated" || a.name == "java.lang.Deprecated")
+    {
+        return true;
+    }
+    javadoc.is_some_and(|doc| doc.contains("@deprecated"))
+}
+
+fn is_deprecated_class(cls: &ClassStub) -> bool {
+    has_deprecated_annotation(&cls.annotations, cls.javadoc.as_deref())
+}
+
+/// Fast (< 5ms) native diagnostics: syntax errors, unused/duplicate imports (`Unnecessary`),
+/// and `@Deprecated` class / method / field usages (`Deprecated`) when `index` is provided.
+pub fn compute_native_diagnostics_with_index(
+    index: Option<&WorkspaceIndex>,
+    file: &FileStub,
+    src: &str,
+    tree: Option<&Tree>,
+) -> Vec<NativeDiagnostic> {
     let mut diags = Vec::new();
 
     // 1. Tree-sitter syntax errors
@@ -100,7 +126,156 @@ pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagn
         }
     }
 
+    // 3. Instant native `@Deprecated` type / method / field usage checks (tagged `Deprecated`)
+    if let Some(index) = index {
+        let owned_tree;
+        let tree_ref = match tree {
+            Some(t) => Some(t),
+            None => {
+                owned_tree = parse_java(src);
+                owned_tree.as_ref()
+            }
+        };
+        if let Some(t) = tree_ref {
+            collect_deprecation_diagnostics(index, file, src, t, &mut diags);
+        }
+    }
+
     diags
+}
+
+fn collect_deprecation_diagnostics(
+    index: &WorkspaceIndex,
+    file: &FileStub,
+    src: &str,
+    tree: &Tree,
+    out: &mut Vec<NativeDiagnostic>,
+) {
+    let idx = LineIndex::new(src);
+    let primary_cls = file.classes.first();
+    let mut type_cache: HashMap<String, Option<Arc<ClassStub>>> = HashMap::new();
+    let mut resolve_cached = |name: &str, enclosing: Option<&ClassStub>| -> Option<Arc<ClassStub>> {
+        if let Some(cached) = type_cache.get(name) {
+            return cached.clone();
+        }
+        let fqn = resolve_type_name(index, Some(file), enclosing, name);
+        let cls = fqn.and_then(|f| index.get_class(&f));
+        type_cache.insert(name.to_string(), cls.clone());
+        cls
+    };
+
+    // Build quick field-name -> receiver ClassStub map for enclosing classes
+    let mut field_type_map: HashMap<String, Arc<ClassStub>> = HashMap::new();
+    for c in &file.classes {
+        for f in &c.fields {
+            if let Some(fc) = resolve_cached(&f.ty.name, Some(c)) {
+                field_type_map.insert(f.name.clone(), fc);
+            }
+        }
+    }
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_declaration" | "package_declaration" => continue,
+            "type_identifier" => {
+                let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
+                // Do not warn on the declaration name of a deprecated class itself or a type parameter
+                if matches!(
+                    parent_kind,
+                    "class_declaration"
+                        | "interface_declaration"
+                        | "enum_declaration"
+                        | "annotation_type_declaration"
+                        | "record_declaration"
+                        | "type_parameter"
+                ) {
+                    continue;
+                }
+                if let Ok(name) = node.utf8_text(src.as_bytes()) {
+                    if name.len() <= 1 || name == "var" {
+                        continue;
+                    }
+                    let start = idx.byte_to_line_col(src, node.start_byte());
+                    let enclosing = find_enclosing_class(file, start).or(primary_cls);
+                    if let Some(target) = resolve_cached(name, enclosing) {
+                        if enclosing.is_some_and(|e| e.fqn == target.fqn) {
+                            continue;
+                        }
+                        if is_deprecated_class(&target) {
+                            let end = idx.byte_to_line_col(src, node.end_byte());
+                            out.push(NativeDiagnostic {
+                                range: TextRange::new(start, end),
+                                severity: NativeSeverity::Warning,
+                                message: format!("`{}` is deprecated", target.simple_name),
+                                source: "java-analyzer",
+                                tags: vec![NativeDiagnosticTag::Deprecated],
+                            });
+                        }
+                    }
+                }
+            }
+            "method_invocation" => {
+                if let Some(name_n) = node.child_by_field_name("name") {
+                    if let Ok(mname) = name_n.utf8_text(src.as_bytes()) {
+                        let recv_cls = if let Some(obj) = node.child_by_field_name("object") {
+                            let obj_text = obj.utf8_text(src.as_bytes()).unwrap_or("").trim();
+                            if obj_text == "this" {
+                                let start = idx.byte_to_line_col(src, node.start_byte());
+                                find_enclosing_class(file, start)
+                                    .and_then(|c| index.get_class(&c.fqn))
+                            } else if let Some(fc) = field_type_map.get(obj_text) {
+                                Some(fc.clone())
+                            } else if obj.kind() == "identifier"
+                                && obj_text.chars().next().is_some_and(|c| c.is_uppercase())
+                            {
+                                let start = idx.byte_to_line_col(src, node.start_byte());
+                                let enclosing = find_enclosing_class(file, start).or(primary_cls);
+                                resolve_cached(obj_text, enclosing)
+                            } else {
+                                None
+                            }
+                        } else {
+                            let start = idx.byte_to_line_col(src, node.start_byte());
+                            find_enclosing_class(file, start)
+                                .and_then(|c| index.get_class(&c.fqn))
+                        };
+
+                        if let Some(rc) = recv_cls {
+                            let deprecated_method = rc.methods.iter().any(|m| {
+                                m.name == mname
+                                    && has_deprecated_annotation(
+                                        &m.annotations,
+                                        m.javadoc.as_deref(),
+                                    )
+                            });
+                            if deprecated_method {
+                                let start = idx.byte_to_line_col(src, name_n.start_byte());
+                                let end = idx.byte_to_line_col(src, name_n.end_byte());
+                                out.push(NativeDiagnostic {
+                                    range: TextRange::new(start, end),
+                                    severity: NativeSeverity::Warning,
+                                    message: format!(
+                                        "`{}.{mname}()` is deprecated",
+                                        rc.simple_name
+                                    ),
+                                    source: "java-analyzer",
+                                    tags: vec![NativeDiagnosticTag::Deprecated],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for i in (0..node.child_count()).rev() {
+            if let Some(ch) = node.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

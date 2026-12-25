@@ -167,6 +167,13 @@ impl ClassStub {
             })
             .collect();
 
+        let deprecated_ann = || AnnotationStub {
+            name: "java.lang.Deprecated".to_string(),
+            simple_name: "Deprecated".to_string(),
+            raw_args: None,
+            range: TextRange::default(),
+        };
+
         let fields = model
             .fields
             .into_iter()
@@ -174,7 +181,11 @@ impl ClassStub {
                 name: f.name,
                 ty: f.ty,
                 modifiers: Modifiers::from(f.flags),
-                annotations: Vec::new(),
+                annotations: if f.deprecated {
+                    vec![deprecated_ann()]
+                } else {
+                    Vec::new()
+                },
                 javadoc: None,
                 name_range: TextRange::default(),
                 full_range: TextRange::default(),
@@ -211,7 +222,11 @@ impl ClassStub {
                 return_type: m.return_type,
                 throws: m.throws,
                 modifiers: Modifiers::from(m.flags),
-                annotations: Vec::new(),
+                annotations: if m.deprecated {
+                    vec![deprecated_ann()]
+                } else {
+                    Vec::new()
+                },
                 javadoc: None,
                 name_range: TextRange::default(),
                 full_range: TextRange::default(),
@@ -227,7 +242,11 @@ impl ClassStub {
             enclosing_fqn,
             kind: model.kind,
             modifiers: Modifiers::from(model.flags),
-            annotations: Vec::new(),
+            annotations: if model.deprecated {
+                vec![deprecated_ann()]
+            } else {
+                Vec::new()
+            },
             type_params,
             super_class: model.super_class,
             interfaces: model.interfaces,

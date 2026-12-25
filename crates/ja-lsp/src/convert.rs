@@ -126,6 +126,14 @@ pub fn to_lsp_native_diag(d: NativeDiagnostic) -> Diagnostic {
 }
 
 pub fn to_lsp_javac_diag(d: JavacDiagnostic) -> Diagnostic {
+    let is_deprecated = d.code.contains("deprecated")
+        || d.message.contains("has been deprecated")
+        || d.message.contains("[deprecation]");
+    let tags = if is_deprecated {
+        Some(vec![DiagnosticTag::DEPRECATED])
+    } else {
+        None
+    };
     Diagnostic {
         range: to_lsp_range(d.range),
         severity: Some(match d.severity {
@@ -140,6 +148,7 @@ pub fn to_lsp_javac_diag(d: JavacDiagnostic) -> Diagnostic {
         },
         source: Some("javac".to_string()),
         message: d.message,
+        tags,
         ..Default::default()
     }
 }
