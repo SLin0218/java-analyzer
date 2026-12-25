@@ -567,7 +567,6 @@ dependencies = [
  "roxmltree",
  "serde",
  "sha2",
- "tracing",
 ]
 
 [[package]]

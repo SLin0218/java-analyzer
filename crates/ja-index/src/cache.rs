@@ -15,8 +15,11 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const CACHE_SCHEMA_VERSION: u32 = 2;
 
@@ -126,7 +129,16 @@ fn write_two_level_cache(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let tmp_body = body_path.with_extension("body.tmp");
+    // Sort stubs deterministically by FQN so parallel indexing (`rayon`) always produces
+    // identical `.body` offsets and `.hdr` payloads even if multiple threads/processes race.
+    stubs.sort_by(|a, b| a.fqn.cmp(&b.fqn));
+
+    let unique = format!(
+        "{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_body = body_path.with_extension(format!("body.{unique}.tmp"));
     let mut body_buf = Vec::with_capacity(stubs.len() * 256);
     let mut headers = Vec::with_capacity(stubs.len());
 
@@ -156,8 +168,12 @@ fn write_two_level_cache(
     }
 
     if let Ok(mut f) = File::create(&tmp_body) {
-        if f.write_all(&body_buf).is_ok() {
-            let _ = std::fs::rename(&tmp_body, body_path);
+        if f.write_all(&body_buf).is_ok() && f.sync_data().is_ok() {
+            if std::fs::rename(&tmp_body, body_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_body);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_body);
         }
     }
 
@@ -167,9 +183,13 @@ fn write_two_level_cache(
         headers: headers.clone(),
     };
     if let Ok(hdr_bytes) = bincode::serialize(&hdr_payload) {
-        let tmp_hdr = hdr_path.with_extension("hdr.tmp");
+        let tmp_hdr = hdr_path.with_extension(format!("hdr.{unique}.tmp"));
         if std::fs::write(&tmp_hdr, &hdr_bytes).is_ok() {
-            let _ = std::fs::rename(&tmp_hdr, hdr_path);
+            if std::fs::rename(&tmp_hdr, hdr_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_hdr);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_hdr);
         }
     }
 
