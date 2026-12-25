@@ -17,7 +17,7 @@ pub use extras::{
     call_hierarchy_incoming, call_hierarchy_outgoing, compute_inlay_hints,
     compute_native_diagnostics, compute_semantic_tokens, type_hierarchy_subtypes,
     type_hierarchy_supertypes, CallHierarchyEdge, InlayHintItem, InlayHintKindSimple,
-    NativeDiagnostic, NativeSeverity, SemanticTokenRaw, TypeHierarchyNode,
+    NativeDiagnostic, NativeDiagnosticTag, NativeSeverity, SemanticTokenRaw, TypeHierarchyNode,
 };
 pub use format::{format_java_document, format_java_range, FormatOptions};
 pub use hover::{compute_hover, compute_signature_help, HoverResult, SignatureHelpResult};

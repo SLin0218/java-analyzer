@@ -2,7 +2,7 @@ use ja_analysis::{
     call_hierarchy_incoming, compute_code_actions, compute_completions, compute_hover,
     compute_inlay_hints, compute_native_diagnostics, compute_semantic_tokens,
     compute_signature_help, find_references, goto_definition, goto_implementation, rename_symbol,
-    type_hierarchy_subtypes, type_hierarchy_supertypes,
+    type_hierarchy_subtypes, type_hierarchy_supertypes, NativeDiagnosticTag,
 };
 use ja_index::{load_or_index_jmods, WorkspaceIndex};
 use ja_project::discover_jdk;
@@ -303,9 +303,10 @@ public class RefactorDemo implements Repository<User, Long> {
     let edits = rename_symbol(&vfs, &index, &stub, code, &tree, LineCol { line: 8, col: 13 }, "localCount").unwrap();
     assert_eq!(edits.get(&path).unwrap().len(), 2);
 
-    // 2. Native diagnostics catches unused import `java.util.Set`
+    // 2. Native diagnostics catches unused import `java.util.Set` and tags it `Unnecessary` (for editor dimming)
     let diags = compute_native_diagnostics(&stub, code);
-    assert!(diags.iter().any(|d| d.message.contains("Unused import")));
+    assert!(diags.iter().any(|d| d.message.contains("Unused import")
+        && d.tags.contains(&NativeDiagnosticTag::Unnecessary)));
 
     // 3. Code Actions on `Map` (line 16 col 9): offers `Import 'java.util.Map'`, `Organize Imports`, `Implement 2 missing method(s)`
     let actions = compute_code_actions(

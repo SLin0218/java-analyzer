@@ -2,7 +2,7 @@
 
 use ja_analysis::{
     ActionEdit, CompletionItemKindSimple, CompletionResult, InlayHintItem, InlayHintKindSimple,
-    NativeDiagnostic, NativeSeverity, NavLocation, SemanticTokenRaw,
+    NativeDiagnostic, NativeDiagnosticTag, NativeSeverity, NavLocation, SemanticTokenRaw,
 };
 use ja_bytecode::ClassKind;
 use ja_javac::{JavacDiagnostic, JavacSeverity};
@@ -98,6 +98,19 @@ pub fn to_lsp_completion(item: CompletionResult) -> CompletionItem {
 }
 
 pub fn to_lsp_native_diag(d: NativeDiagnostic) -> Diagnostic {
+    let tags = if d.tags.is_empty() {
+        None
+    } else {
+        Some(
+            d.tags
+                .into_iter()
+                .map(|t| match t {
+                    NativeDiagnosticTag::Unnecessary => DiagnosticTag::UNNECESSARY,
+                    NativeDiagnosticTag::Deprecated => DiagnosticTag::DEPRECATED,
+                })
+                .collect(),
+        )
+    };
     Diagnostic {
         range: to_lsp_range(d.range),
         severity: Some(match d.severity {
@@ -107,6 +120,7 @@ pub fn to_lsp_native_diag(d: NativeDiagnostic) -> Diagnostic {
         }),
         source: Some(d.source.to_string()),
         message: d.message,
+        tags,
         ..Default::default()
     }
 }

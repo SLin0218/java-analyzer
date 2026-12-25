@@ -19,15 +19,22 @@ pub enum NativeSeverity {
     Hint,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDiagnosticTag {
+    Unnecessary,
+    Deprecated,
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeDiagnostic {
     pub range: TextRange,
     pub severity: NativeSeverity,
     pub message: String,
     pub source: &'static str,
+    pub tags: Vec<NativeDiagnosticTag>,
 }
 
-/// Fast (< 5ms) native diagnostics: syntax errors + unused imports.
+/// Fast (< 5ms) native diagnostics: syntax errors + unused/duplicate imports.
 pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagnostic> {
     let mut diags = Vec::new();
 
@@ -38,18 +45,25 @@ pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagn
             severity: NativeSeverity::Error,
             message: err.message.clone(),
             source: "java-analyzer",
+            tags: Vec::new(),
         });
     }
 
-    // 2. Unused explicit imports
+    // 2. Unused & duplicate explicit imports (tagged `Unnecessary` so editors dim/fade them)
     if !file.imports.is_empty() {
         let first_imp = file.imports.first().unwrap().range.start.line;
         let last_imp = file.imports.last().unwrap().range.end.line;
+        let pkg_line = file.package_range.map(|r| (r.start.line, r.end.line));
         let mut used = HashSet::new();
         for (idx_line, line_text) in src.lines().enumerate() {
             let ln = idx_line as u32;
             if ln >= first_imp && ln <= last_imp {
                 continue;
+            }
+            if let Some((ps, pe)) = pkg_line {
+                if ln >= ps && ln <= pe {
+                    continue;
+                }
             }
             for tok in line_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
                 if !tok.is_empty() {
@@ -57,7 +71,19 @@ pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagn
                 }
             }
         }
+        let mut seen_imports: HashSet<(&str, bool, bool)> = HashSet::new();
         for imp in &file.imports {
+            let key = (imp.path.as_str(), imp.is_static, imp.is_wildcard);
+            if !seen_imports.insert(key) {
+                diags.push(NativeDiagnostic {
+                    range: imp.range,
+                    severity: NativeSeverity::Warning,
+                    message: format!("Duplicate import `{}`", imp.path),
+                    source: "java-analyzer",
+                    tags: vec![NativeDiagnosticTag::Unnecessary],
+                });
+                continue;
+            }
             if !imp.is_wildcard {
                 if let Some(simple) = imp.path.rsplit('.').next() {
                     if !used.contains(simple) {
@@ -66,6 +92,7 @@ pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagn
                             severity: NativeSeverity::Warning,
                             message: format!("Unused import `{}`", imp.path),
                             source: "java-analyzer",
+                            tags: vec![NativeDiagnosticTag::Unnecessary],
                         });
                     }
                 }
