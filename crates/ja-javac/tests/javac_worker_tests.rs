@@ -71,6 +71,29 @@ async fn test_javac_worker_reports_and_clears_type_errors() {
     );
     eprintln!("JaJavacWorker in-memory overlay={overlay_ms}ms");
 
+    // 4. Exact UTF-16 column check on a line with leading Tab + Chinese characters (no 8-space tab drift!)
+    let mut tab_overlays = std::collections::HashMap::new();
+    // Line 2: "\tString s = \"中文\"; int bad = \"oops\";"
+    // UTF-16 index of "\"oops\"" = 1(\t) + 17(`String s = "中文"; `) + 10(`int bad = `) = 28
+    tab_overlays.insert(
+        file.clone(),
+        "package demo;\npublic class Broken {\n\tString s = \"中文\"; int bad = \"oops\";\n}\n".to_string(),
+    );
+    let diags4 = svc
+        .check_files_with_overlays(&model, &[file.clone()], &tab_overlays)
+        .await
+        .unwrap();
+    let tab_diag = diags4
+        .get(&file)
+        .and_then(|v| v.iter().find(|d| d.severity == JavacSeverity::Error))
+        .expect("expected error on tabbed+Chinese line");
+    assert_eq!(tab_diag.range.start.line, 2);
+    assert_eq!(
+        tab_diag.range.start.col, 28,
+        "expected exact UTF-16 col 28 (not tab-expanded 35): {tab_diag:?}"
+    );
+    assert_eq!(tab_diag.range.end.col, 34, "expected span covering \"oops\": {tab_diag:?}");
+
     svc.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

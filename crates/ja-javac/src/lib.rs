@@ -28,7 +28,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
-public class JaJavacWorkerV2 {
+public class JaJavacWorkerV3 {
     static class InMemoryJavaFile extends SimpleJavaFileObject {
         private final String content;
         private final File diskFile;
@@ -49,6 +49,59 @@ public class JaJavacWorkerV2 {
         }
     }
 
+    static class NullOutputJavaFile extends SimpleJavaFileObject {
+        private static final OutputStream NOOP_STREAM = new OutputStream() {
+            @Override public void write(int b) {}
+            @Override public void write(byte[] b, int off, int len) {}
+        };
+
+        NullOutputJavaFile(String className, Kind kind) {
+            super(URI.create("mem:///discard/" + className.replace('.', '/') + kind.extension), kind);
+        }
+
+        @Override
+        public OutputStream openOutputStream() {
+            return NOOP_STREAM;
+        }
+    }
+
+    private static int[] offsetToLineCol(CharSequence text, int offset) {
+        int len = text.length();
+        int limit = Math.max(0, Math.min(offset, len));
+        int line = 0;
+        int col = 0;
+        for (int i = 0; i < limit; i++) {
+            char c = text.charAt(i);
+            if (c == '\n') {
+                line++;
+                col = 0;
+            } else if (c != '\r') {
+                col++;
+            }
+        }
+        return new int[] { line, col };
+    }
+
+    private static int endOfLineCol(CharSequence text, int startOffset, int startCol) {
+        int len = text.length();
+        int col = startCol;
+        for (int i = Math.max(0, Math.min(startOffset, len)); i < len; i++) {
+            char c = text.charAt(i);
+            if (c == '\n' || c == '\r') break;
+            col++;
+        }
+        return Math.max(col, startCol + 1);
+    }
+
+    private static boolean isNoisySummaryNote(Diagnostic<? extends JavaFileObject> d, String code) {
+        if (d.getKind() != Diagnostic.Kind.NOTE) return false;
+        if (d.getPosition() == Diagnostic.NOPOS) return true;
+        return code.startsWith("compiler.note.deprecated")
+            || code.startsWith("compiler.note.unchecked")
+            || code.startsWith("compiler.note.preview")
+            || code.startsWith("compiler.note.recompile");
+    }
+
     public static void main(String[] args) throws Exception {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
@@ -63,7 +116,7 @@ public class JaJavacWorkerV2 {
             if (line.isEmpty()) continue;
             if ("QUIT".equals(line)) break;
             try {
-                // Protocol v2: TAB-separated fields:
+                // Protocol v3: TAB-separated fields:
                 // outDir \t classpath \t sourcepath \t enableProc \t file1;file2... \t base64_overlay_count
                 // followed by `overlay_count` lines of: absPath \t base64Utf8Content
                 String[] parts = line.split("\t", -1);
@@ -71,7 +124,6 @@ public class JaJavacWorkerV2 {
                     pw.println("[]");
                     continue;
                 }
-                String outDir = parts[0];
                 String cp = parts[1];
                 String sp = parts[2];
                 boolean enableProc = "1".equals(parts[3]);
@@ -91,8 +143,6 @@ public class JaJavacWorkerV2 {
                 }
 
                 List<String> opts = new ArrayList<>();
-                opts.add("-d");
-                opts.add(outDir);
                 opts.add("-Xlint:deprecation");
                 if (!enableProc) {
                     opts.add("-proc:none");
@@ -122,12 +172,18 @@ public class JaJavacWorkerV2 {
                         }
                     }
 
-                    // Wrap file manager so secondary source lookups also see unsaved overlays
-                    JavaFileManager overlayFm = overlays.isEmpty() ? fm : new ForwardingJavaFileManager<StandardJavaFileManager>(fm) {
+                    // Always wrap file manager: discard compiled .class output in memory (zero disk pollution)
+                    // and serve unsaved in-memory overlays for secondary source lookups.
+                    JavaFileManager overlayFm = new ForwardingJavaFileManager<StandardJavaFileManager>(fm) {
+                        @Override
+                        public JavaFileObject getJavaFileForOutput(Location location, String className, JavaFileObject.Kind kind, FileObject sibling) {
+                            return new NullOutputJavaFile(className, kind);
+                        }
+
                         @Override
                         public JavaFileObject getJavaFileForInput(Location location, String className, JavaFileObject.Kind kind) throws IOException {
                             JavaFileObject orig = super.getJavaFileForInput(location, className, kind);
-                            if (orig != null && kind == JavaFileObject.Kind.SOURCE) {
+                            if (!overlays.isEmpty() && orig != null && kind == JavaFileObject.Kind.SOURCE) {
                                 try {
                                     String abs = new File(orig.toUri()).getAbsolutePath();
                                     if (overlays.containsKey(abs)) {
@@ -145,25 +201,71 @@ public class JaJavacWorkerV2 {
                     }
                 }
 
+                Map<String, CharSequence> contentCache = new HashMap<>();
                 StringBuilder sb = new StringBuilder();
                 sb.append('[');
                 boolean first = true;
                 for (Diagnostic<? extends JavaFileObject> d : collector.getDiagnostics()) {
                     if (d.getSource() == null) continue;
+                    String code = d.getCode() == null ? "" : d.getCode();
+                    if (isNoisySummaryNote(d, code)) continue;
+                    if (d.getPosition() == Diagnostic.NOPOS && d.getLineNumber() == Diagnostic.NOPOS) continue;
+
+                    String fpath;
+                    try {
+                        fpath = new File(d.getSource().toUri()).getAbsolutePath();
+                    } catch (Exception e) {
+                        continue;
+                    }
+
+                    CharSequence content = contentCache.get(fpath);
+                    if (content == null) {
+                        try {
+                            content = overlays.containsKey(fpath)
+                                ? overlays.get(fpath)
+                                : d.getSource().getCharContent(true);
+                        } catch (Exception ignored) {
+                            content = null;
+                        }
+                        if (content != null) contentCache.put(fpath, content);
+                    }
+
+                    long startLine;
+                    long startCol;
+                    long endLine;
+                    long endCol;
+                    if (content != null && d.getPosition() != Diagnostic.NOPOS) {
+                        int sPos = (int) (d.getStartPosition() != Diagnostic.NOPOS ? d.getStartPosition() : d.getPosition());
+                        int ePos = (int) (d.getEndPosition() != Diagnostic.NOPOS && d.getEndPosition() > sPos
+                            ? d.getEndPosition()
+                            : sPos + 1);
+                        int[] sLC = offsetToLineCol(content, sPos);
+                        int[] eLC = offsetToLineCol(content, ePos);
+                        startLine = sLC[0];
+                        startCol = sLC[1];
+                        if (eLC[0] > sLC[0]) {
+                            endLine = sLC[0];
+                            endCol = endOfLineCol(content, sPos, sLC[1]);
+                        } else {
+                            endLine = eLC[0];
+                            endCol = Math.max(eLC[1], sLC[1] + 1);
+                        }
+                    } else {
+                        startLine = Math.max(1, d.getLineNumber()) - 1;
+                        startCol = Math.max(1, d.getColumnNumber()) - 1;
+                        endLine = startLine;
+                        endCol = startCol + 1;
+                    }
+
                     if (!first) sb.append(',');
                     first = false;
-                    String fpath = new File(d.getSource().toUri()).getAbsolutePath();
                     String sev = d.getKind().name();
-                    long ln = Math.max(1, d.getLineNumber()) - 1;
-                    long col = Math.max(1, d.getColumnNumber()) - 1;
-                    long span = Math.max(1, d.getEndPosition() - d.getStartPosition());
-                    if (span > 200) span = 1;
                     String msg = d.getMessage(Locale.ROOT);
-                    String code = d.getCode() == null ? "" : d.getCode();
                     sb.append("{\"file\":").append(jsonStr(fpath))
-                      .append(",\"line\":").append(ln)
-                      .append(",\"col\":").append(col)
-                      .append(",\"len\":").append(span)
+                      .append(",\"line\":").append(startLine)
+                      .append(",\"col\":").append(startCol)
+                      .append(",\"endLine\":").append(endLine)
+                      .append(",\"endCol\":").append(endCol)
                       .append(",\"severity\":").append(jsonStr(sev))
                       .append(",\"code\":").append(jsonStr(code))
                       .append(",\"message\":").append(jsonStr(msg))
@@ -217,11 +319,13 @@ pub struct JavacDiagnostic {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawWorkerDiag {
     file: String,
     line: u32,
     col: u32,
-    len: u32,
+    end_line: u32,
+    end_col: u32,
     severity: String,
     code: String,
     message: String,
@@ -368,8 +472,12 @@ impl JavacService {
                         col: r.col,
                     };
                     let end = LineCol {
-                        line: r.line,
-                        col: r.col.saturating_add(r.len.max(1)),
+                        line: r.end_line,
+                        col: r.end_col.max(if r.end_line == r.line {
+                            r.col.saturating_add(1)
+                        } else {
+                            0
+                        }),
                     };
                     grouped.entry(path.clone()).or_default().push(JavacDiagnostic {
                         file: path,
@@ -421,11 +529,11 @@ impl JavacService {
 async fn ensure_worker_compiled(javac_bin: &Path) -> Result<PathBuf> {
     let worker_dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("java-analyzer/worker-v2");
+        .join("java-analyzer/worker-v3");
     std::fs::create_dir_all(&worker_dir)?;
 
-    let class_file = worker_dir.join("JaJavacWorkerV2.class");
-    let src_file = worker_dir.join("JaJavacWorkerV2.java");
+    let class_file = worker_dir.join("JaJavacWorkerV3.class");
+    let src_file = worker_dir.join("JaJavacWorkerV3.java");
     if class_file.exists() {
         return Ok(worker_dir);
     }
@@ -437,15 +545,15 @@ async fn ensure_worker_compiled(javac_bin: &Path) -> Result<PathBuf> {
         .arg(&src_file)
         .output()
         .await
-        .context("failed to run javac to compile JaJavacWorkerV2")?;
+        .context("failed to run javac to compile JaJavacWorkerV3")?;
 
     if !output.status.success() {
         anyhow::bail!(
-            "javac worker v2 compilation failed: {}",
+            "javac worker v3 compilation failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    debug!("Compiled JaJavacWorkerV2 into {}", worker_dir.display());
+    debug!("Compiled JaJavacWorkerV3 into {}", worker_dir.display());
     Ok(worker_dir)
 }
 
@@ -460,14 +568,14 @@ async fn spawn_worker(java_bin: &Path, javac_bin: &Path, max_heap_mb: u32) -> Re
             "-XX:TieredStopAtLevel=1",
             "-cp",
             &worker_dir.to_string_lossy(),
-            "JaJavacWorkerV2",
+            "JaJavacWorkerV3",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("failed to spawn JaJavacWorkerV2")?;
+        .context("failed to spawn JaJavacWorkerV3")?;
 
     let stdin = child.stdin.take().context("missing stdin")?;
     let stdout = BufReader::new(child.stdout.take().context("missing stdout")?);
