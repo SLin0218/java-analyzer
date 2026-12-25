@@ -1,0 +1,11 @@
+[package]
+name = "ja-syntax"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ja-bytecode = { path = "../ja-bytecode" }
+ja-vfs = { path = "../ja-vfs" }
+serde.workspace = true
+tree-sitter.workspace = true
+tree-sitter-java.workspace = true

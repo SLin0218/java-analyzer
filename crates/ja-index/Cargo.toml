@@ -1,0 +1,18 @@
+[package]
+name = "ja-index"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+dirs.workspace = true
+ja-bytecode = { path = "../ja-bytecode" }
+ja-syntax = { path = "../ja-syntax" }
+ja-vfs = { path = "../ja-vfs" }
+parking_lot.workspace = true
+rayon.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tracing.workspace = true

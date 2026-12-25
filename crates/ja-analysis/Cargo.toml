@@ -1,0 +1,15 @@
+[package]
+name = "ja-analysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ja-bytecode = { path = "../ja-bytecode" }
+ja-index = { path = "../ja-index" }
+ja-syntax = { path = "../ja-syntax" }
+ja-vfs = { path = "../ja-vfs" }
+serde.workspace = true
+tree-sitter.workspace = true
+
+[dev-dependencies]
+ja-project = { path = "../ja-project" }

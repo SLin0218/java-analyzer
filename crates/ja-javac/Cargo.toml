@@ -1,0 +1,14 @@
+[package]
+name = "ja-javac"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+ja-project = { path = "../ja-project" }
+ja-vfs = { path = "../ja-vfs" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

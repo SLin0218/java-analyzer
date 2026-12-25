@@ -1,0 +1,488 @@
+//! Fast native diagnostics, Inlay Hints (`var` type + parameter names),
+//! Semantic Tokens, Type Hierarchy, and Call Hierarchy.
+
+use crate::navigation::{class_to_location, NavLocation};
+use crate::scope::{build_scope_at, count_arguments, identifier_at_offset, infer_expr_node};
+use crate::types::{collect_class_members, find_enclosing_class, resolve_type_name};
+use ja_bytecode::ClassKind;
+use ja_index::WorkspaceIndex;
+use ja_syntax::{parse_java, ClassStub, FileStub};
+use ja_vfs::{LineCol, LineIndex, TextRange, Vfs};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use tree_sitter::{Node, Tree};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSeverity {
+    Error,
+    Warning,
+    Hint,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeDiagnostic {
+    pub range: TextRange,
+    pub severity: NativeSeverity,
+    pub message: String,
+    pub source: &'static str,
+}
+
+/// Fast (< 5ms) native diagnostics: syntax errors + unused imports.
+pub fn compute_native_diagnostics(file: &FileStub, src: &str) -> Vec<NativeDiagnostic> {
+    let mut diags = Vec::new();
+
+    // 1. Tree-sitter syntax errors
+    for err in &file.syntax_errors {
+        diags.push(NativeDiagnostic {
+            range: err.range,
+            severity: NativeSeverity::Error,
+            message: err.message.clone(),
+            source: "java-analyzer",
+        });
+    }
+
+    // 2. Unused explicit imports
+    if !file.imports.is_empty() {
+        let first_imp = file.imports.first().unwrap().range.start.line;
+        let last_imp = file.imports.last().unwrap().range.end.line;
+        let mut used = HashSet::new();
+        for (idx_line, line_text) in src.lines().enumerate() {
+            let ln = idx_line as u32;
+            if ln >= first_imp && ln <= last_imp {
+                continue;
+            }
+            for tok in line_text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
+                if !tok.is_empty() {
+                    used.insert(tok);
+                }
+            }
+        }
+        for imp in &file.imports {
+            if !imp.is_wildcard {
+                if let Some(simple) = imp.path.rsplit('.').next() {
+                    if !used.contains(simple) {
+                        diags.push(NativeDiagnostic {
+                            range: imp.range,
+                            severity: NativeSeverity::Warning,
+                            message: format!("Unused import `{}`", imp.path),
+                            source: "java-analyzer",
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    diags
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlayHintKindSimple {
+    Type,
+    Parameter,
+}
+
+#[derive(Debug, Clone)]
+pub struct InlayHintItem {
+    pub position: LineCol,
+    pub label: String,
+    pub kind: InlayHintKindSimple,
+}
+
+/// Compute Inlay Hints (`var` inferred types & method call parameter names) within `range`.
+pub fn compute_inlay_hints(
+    index: &WorkspaceIndex,
+    file: &FileStub,
+    src: &str,
+    tree: &Tree,
+    range: TextRange,
+) -> Vec<InlayHintItem> {
+    let idx = LineIndex::new(src);
+    let mut hints = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        let start_lc = idx.byte_to_line_col(src, node.start_byte());
+        let end_lc = idx.byte_to_line_col(src, node.end_byte());
+        if end_lc < range.start || start_lc > range.end {
+            continue;
+        }
+
+        match node.kind() {
+            "local_variable_declaration" => {
+                if let Some(ty_node) = node.child_by_field_name("type") {
+                    if ty_node.utf8_text(src.as_bytes()).ok() == Some("var") {
+                        let ctx = build_scope_at(index, file, src, tree, node.start_byte());
+                        let mut c = node.walk();
+                        for ch in node.children(&mut c) {
+                            if ch.kind() == "variable_declarator" {
+                                if let (Some(name_n), Some(val_n)) = (
+                                    ch.child_by_field_name("name"),
+                                    ch.child_by_field_name("value"),
+                                ) {
+                                    if let Some(inferred) = infer_expr_node(index, &ctx, val_n, src) {
+                                        hints.push(InlayHintItem {
+                                            position: idx.byte_to_line_col(src, name_n.end_byte()),
+                                            label: format!(": {}", inferred.ty.simple_display_name()),
+                                            kind: InlayHintKindSimple::Type,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "method_invocation" => {
+                if let (Some(name_n), Some(args_n)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("arguments"),
+                ) {
+                    let arg_nodes: Vec<Node<'_>> = {
+                        let mut v = Vec::new();
+                        let mut c = args_n.walk();
+                        for ch in args_n.children(&mut c) {
+                            if ch.is_named() {
+                                v.push(ch);
+                            }
+                        }
+                        v
+                    };
+                    if !arg_nodes.is_empty() {
+                        let ctx = build_scope_at(index, file, src, tree, node.start_byte());
+                        let owner_fqn = if let Some(obj) = node.child_by_field_name("object") {
+                            infer_expr_node(index, &ctx, obj, src).map(|e| (e.ty.name, e.ty.type_args))
+                        } else {
+                            ctx.enclosing_class.map(|c| (c.fqn.clone(), Vec::new()))
+                        };
+                        if let Some((fqn, targs)) = owner_fqn {
+                            let mname = name_n.utf8_text(src.as_bytes()).unwrap_or("");
+                            let members = collect_class_members(index, &fqn, &targs);
+                            if let Some(rm) = members.methods.iter().find(|m| {
+                                m.method.name == mname
+                                    && m.resolved_params.len() == count_arguments(args_n)
+                            }) {
+                                for (arg_n, (pname, _, _)) in
+                                    arg_nodes.iter().zip(rm.resolved_params.iter())
+                                {
+                                    let arg_txt = arg_n.utf8_text(src.as_bytes()).unwrap_or("");
+                                    // Skip noisy hints when argument already matches param name or param is synthetic `arg0`
+                                    if arg_txt == pname || pname.starts_with("arg") {
+                                        continue;
+                                    }
+                                    hints.push(InlayHintItem {
+                                        position: idx.byte_to_line_col(src, arg_n.start_byte()),
+                                        label: format!("{pname}:"),
+                                        kind: InlayHintKindSimple::Parameter,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let count = node.child_count();
+        for i in (0..count).rev() {
+            if let Some(ch) = node.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+
+    hints
+}
+
+/// Raw semantic token before LSP delta encoding.
+/// Token type indices match the legend registered in `ja-lsp`:
+/// 0=namespace, 1=type, 2=class, 3=interface, 4=enum, 5=typeParameter,
+/// 6=parameter, 7=variable, 8=property, 9=enumMember, 10=method, 11=decorator
+#[derive(Debug, Clone)]
+pub struct SemanticTokenRaw {
+    pub line: u32,
+    pub col: u32,
+    pub length: u32,
+    pub token_type: u32,
+    pub modifiers_bitset: u32,
+}
+
+pub fn compute_semantic_tokens(
+    index: &WorkspaceIndex,
+    file: &FileStub,
+    src: &str,
+    tree: &Tree,
+) -> Vec<SemanticTokenRaw> {
+    let idx = LineIndex::new(src);
+    let mut tokens = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    // Quick lookup sets for fast highlighting
+    let mut type_param_names = HashSet::new();
+    for cls in &file.classes {
+        for tp in &cls.type_params {
+            type_param_names.insert(tp.name.as_str());
+        }
+    }
+
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        let tok_type: Option<(u32, u32)> = match kind {
+            "type_identifier" => {
+                let txt = node.utf8_text(src.as_bytes()).unwrap_or("");
+                if type_param_names.contains(txt) {
+                    Some((5, 0)) // typeParameter
+                } else if let Some(fqn) = resolve_type_name(index, Some(file), None, txt) {
+                    match index.get_class(&fqn).map(|c| c.kind) {
+                        Some(ClassKind::Interface) => Some((3, 0)),
+                        Some(ClassKind::Enum) => Some((4, 0)),
+                        Some(ClassKind::Annotation) => Some((11, 0)),
+                        _ => Some((2, 0)),
+                    }
+                } else {
+                    Some((1, 0))
+                }
+            }
+            "identifier" => {
+                if let Some(p) = node.parent() {
+                    match p.kind() {
+                        "class_declaration" | "record_declaration" if p.child_by_field_name("name") == Some(node) => Some((2, 1)),
+                        "interface_declaration" if p.child_by_field_name("name") == Some(node) => Some((3, 1)),
+                        "enum_declaration" if p.child_by_field_name("name") == Some(node) => Some((4, 1)),
+                        "method_declaration" | "method_invocation" if p.child_by_field_name("name") == Some(node) => Some((10, 0)),
+                        "formal_parameter" if p.child_by_field_name("name") == Some(node) => Some((6, 0)),
+                        "enum_constant" if p.child_by_field_name("name") == Some(node) => Some((9, 2)),
+                        "marker_annotation" | "annotation" if p.child_by_field_name("name") == Some(node) => Some((11, 0)),
+                        "field_access" if p.child_by_field_name("field") == Some(node) => Some((8, 0)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((tt, mods)) = tok_type {
+            let start = idx.byte_to_line_col(src, node.start_byte());
+            let end = idx.byte_to_line_col(src, node.end_byte());
+            if start.line == end.line && end.col > start.col {
+                tokens.push(SemanticTokenRaw {
+                    line: start.line,
+                    col: start.col,
+                    length: end.col - start.col,
+                    token_type: tt,
+                    modifiers_bitset: mods,
+                });
+            }
+        }
+
+        let count = node.child_count();
+        for i in (0..count).rev() {
+            if let Some(ch) = node.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+
+    tokens.sort_by_key(|t| (t.line, t.col));
+    tokens
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeHierarchyNode {
+    pub fqn: String,
+    pub simple_name: String,
+    pub kind: ClassKind,
+    pub location: NavLocation,
+}
+
+pub fn type_hierarchy_supertypes(index: &WorkspaceIndex, fqn: &str) -> Vec<TypeHierarchyNode> {
+    let Some(cls) = index.get_class(fqn) else {
+        return Vec::new();
+    };
+    let owner_file = cls.source_path.as_deref().and_then(|p| index.get_file(p));
+    let mut parents = Vec::new();
+    if let Some(sup) = &cls.super_class {
+        let rfqn = resolve_type_name(index, owner_file.as_deref(), Some(&cls), &sup.name)
+            .unwrap_or_else(|| sup.name.clone());
+        if let Some(pcls) = index.get_class(&rfqn) {
+            if let Some(loc) = class_to_location(index, &pcls, None) {
+                parents.push(class_to_hierarchy_node(&pcls, loc));
+            }
+        }
+    }
+    for iface in &cls.interfaces {
+        let rfqn = resolve_type_name(index, owner_file.as_deref(), Some(&cls), &iface.name)
+            .unwrap_or_else(|| iface.name.clone());
+        if let Some(pcls) = index.get_class(&rfqn) {
+            if let Some(loc) = class_to_location(index, &pcls, None) {
+                parents.push(class_to_hierarchy_node(&pcls, loc));
+            }
+        }
+    }
+    parents
+}
+
+pub fn type_hierarchy_subtypes(index: &WorkspaceIndex, fqn: &str) -> Vec<TypeHierarchyNode> {
+    index
+        .direct_subtypes(fqn)
+        .into_iter()
+        .filter_map(|sub| {
+            let loc = class_to_location(index, &sub, None)?;
+            Some(class_to_hierarchy_node(&sub, loc))
+        })
+        .collect()
+}
+
+fn class_to_hierarchy_node(cls: &ClassStub, loc: NavLocation) -> TypeHierarchyNode {
+    TypeHierarchyNode {
+        fqn: cls.fqn.clone(),
+        simple_name: cls.simple_name.clone(),
+        kind: cls.kind,
+        location: loc,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CallHierarchyEdge {
+    pub caller_name: String,
+    pub owner_fqn: String,
+    pub path: PathBuf,
+    pub declaration_range: TextRange,
+    pub call_ranges: Vec<TextRange>,
+}
+
+/// Find incoming callers of `method_name` across workspace files using the identifier inverted index.
+pub fn call_hierarchy_incoming(
+    vfs: &Vfs,
+    index: &WorkspaceIndex,
+    method_name: &str,
+) -> Vec<CallHierarchyEdge> {
+    let candidates = index.candidate_files_for_identifier(method_name);
+    let mut edges = Vec::new();
+
+    for path in candidates {
+        let Some(doc) = vfs.get_or_read(&path) else {
+            continue;
+        };
+        let Some(fstub) = index.get_file(&path) else {
+            continue;
+        };
+        let Some(tree) = parse_java(&doc.text) else {
+            continue;
+        };
+
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "method_invocation" {
+                if let Some(n) = node.child_by_field_name("name") {
+                    if n.utf8_text(doc.text.as_bytes()).ok() == Some(method_name) {
+                        let call_rng = doc.byte_range_to_text_range(n.start_byte(), n.end_byte());
+                        if let Some((caller_name, decl_rng, owner_fqn)) =
+                            find_enclosing_method_stub(&fstub, call_rng.start)
+                        {
+                            edges.push(CallHierarchyEdge {
+                                caller_name,
+                                owner_fqn,
+                                path: path.clone(),
+                                declaration_range: decl_rng,
+                                call_ranges: vec![call_rng],
+                            });
+                        }
+                    }
+                }
+            }
+            for i in (0..node.child_count()).rev() {
+                if let Some(ch) = node.child(i) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Find outgoing method calls inside the method declared at `decl_pos`.
+pub fn call_hierarchy_outgoing(
+    index: &WorkspaceIndex,
+    file: &FileStub,
+    src: &str,
+    tree: &Tree,
+    decl_pos: LineCol,
+) -> Vec<CallHierarchyEdge> {
+    let idx = LineIndex::new(src);
+    let byte = idx.line_col_to_byte(src, decl_pos);
+    let Some(mut cur) = tree.root_node().descendant_for_byte_range(byte, byte) else {
+        return Vec::new();
+    };
+    while !matches!(cur.kind(), "method_declaration" | "constructor_declaration") {
+        let Some(p) = cur.parent() else {
+            return Vec::new();
+        };
+        cur = p;
+    }
+
+    let mut edges = Vec::new();
+    let mut stack = vec![cur];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "method_invocation" {
+            if let Some(n) = node.child_by_field_name("name") {
+                if let Ok(mname) = n.utf8_text(src.as_bytes()) {
+                    let call_rng = TextRange {
+                        start: idx.byte_to_line_col(src, n.start_byte()),
+                        end: idx.byte_to_line_col(src, n.end_byte()),
+                    };
+                    if let Some(loc) =
+                        crate::navigation::goto_definition(index, file, src, tree, call_rng.start)
+                    {
+                        edges.push(CallHierarchyEdge {
+                            caller_name: mname.to_string(),
+                            owner_fqn: String::new(),
+                            path: loc.path,
+                            declaration_range: loc.range,
+                            call_ranges: vec![call_rng],
+                        });
+                    }
+                }
+            }
+        }
+        for i in (0..node.child_count()).rev() {
+            if let Some(ch) = node.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+    edges
+}
+
+fn find_enclosing_method_stub(
+    file: &FileStub,
+    pos: LineCol,
+) -> Option<(String, TextRange, String)> {
+    let cls = find_enclosing_class(file, pos)?;
+    for m in &cls.methods {
+        if m.full_range.contains(pos) {
+            return Some((m.name.clone(), m.name_range, cls.fqn.clone()));
+        }
+    }
+    None
+}
+
+/// Resolve the FQN of a class under cursor (used by `prepareTypeHierarchy`).
+pub fn resolve_class_at_pos(
+    index: &WorkspaceIndex,
+    file: &FileStub,
+    src: &str,
+    pos: LineCol,
+) -> Option<TypeHierarchyNode> {
+    let idx = LineIndex::new(src);
+    let byte = idx.line_col_to_byte(src, pos);
+    let (ident, _, _) = identifier_at_offset(src, byte)?;
+    let enclosing = find_enclosing_class(file, pos);
+    let fqn = resolve_type_name(index, Some(file), enclosing, &ident)?;
+    let cls = index.get_class(&fqn)?;
+    let loc = class_to_location(index, &cls, None)?;
+    Some(class_to_hierarchy_node(&cls, loc))
+}

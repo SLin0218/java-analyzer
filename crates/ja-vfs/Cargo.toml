@@ -1,0 +1,9 @@
+[package]
+name = "ja-vfs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dashmap.workspace = true
+serde.workspace = true
+url.workspace = true

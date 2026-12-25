@@ -1,0 +1,27 @@
+[package]
+name = "ja-lsp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "java-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ja-analysis = { path = "../ja-analysis" }
+ja-bytecode = { path = "../ja-bytecode" }
+ja-index = { path = "../ja-index" }
+ja-javac = { path = "../ja-javac" }
+ja-project = { path = "../ja-project" }
+ja-syntax = { path = "../ja-syntax" }
+ja-vfs = { path = "../ja-vfs" }
+parking_lot.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-lsp.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
