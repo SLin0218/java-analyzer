@@ -236,6 +236,83 @@ fn extract_javadoc_referenced_types(javadoc: &str, out: &mut HashSet<String>) {
     }
 }
 
+fn node_suppresses_deprecation(node: Node<'_>, src: &str) -> bool {
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        if ch.kind() == "modifiers" {
+            if let Ok(text) = ch.utf8_text(src.as_bytes()) {
+                if text.contains("SuppressWarnings")
+                    && (text.contains("\"deprecation\"") || text.contains("\"all\""))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_method_local_types<F>(
+    method_node: Node<'_>,
+    src: &str,
+    enclosing: Option<&ClassStub>,
+    resolve_cached: &mut F,
+) -> HashMap<String, Arc<ClassStub>>
+where
+    F: FnMut(&str, Option<&ClassStub>) -> Option<Arc<ClassStub>>,
+{
+    let mut locals = HashMap::new();
+    let mut stack = vec![method_node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "formal_parameter" | "spread_parameter" => {
+                if let (Some(ty_n), Some(name_n)) = (
+                    n.child_by_field_name("type"),
+                    n.child_by_field_name("name"),
+                ) {
+                    if let (Ok(ty_txt), Ok(name_txt)) = (
+                        ty_n.utf8_text(src.as_bytes()),
+                        name_n.utf8_text(src.as_bytes()),
+                    ) {
+                        let base = ty_txt.split('<').next().unwrap_or(ty_txt).trim().trim_end_matches("[]").trim();
+                        if let Some(cls) = resolve_cached(base, enclosing) {
+                            locals.insert(name_txt.to_string(), cls);
+                        }
+                    }
+                }
+            }
+            "local_variable_declaration" => {
+                if let Some(ty_n) = n.child_by_field_name("type") {
+                    if let Ok(ty_txt) = ty_n.utf8_text(src.as_bytes()) {
+                        let base = ty_txt.split('<').next().unwrap_or(ty_txt).trim().trim_end_matches("[]").trim();
+                        if base != "var" {
+                            if let Some(cls) = resolve_cached(base, enclosing) {
+                                let mut c = n.walk();
+                                for ch in n.children(&mut c) {
+                                    if ch.kind() == "variable_declarator" {
+                                        if let Some(name_n) = ch.child_by_field_name("name") {
+                                            if let Ok(name_txt) = name_n.utf8_text(src.as_bytes()) {
+                                                locals.insert(name_txt.to_string(), cls.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for i in (0..n.child_count()).rev() {
+            if let Some(ch) = n.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+    locals
+}
+
 fn collect_deprecation_diagnostics(
     index: &WorkspaceIndex,
     file: &FileStub,
@@ -266,13 +343,69 @@ fn collect_deprecation_diagnostics(
         }
     }
 
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
+    // Walk with a recursive helper so `@SuppressWarnings("deprecation")` and method-scoped locals
+    // naturally apply to the exact enclosing subtree.
+    #[allow(clippy::too_many_arguments)]
+    fn visit<F>(
+        node: Node<'_>,
+        index: &WorkspaceIndex,
+        file: &FileStub,
+        primary_cls: Option<&ClassStub>,
+        src: &str,
+        idx: &LineIndex,
+        field_type_map: &HashMap<String, Arc<ClassStub>>,
+        local_types: &HashMap<String, Arc<ClassStub>>,
+        resolve_cached: &mut F,
+        out: &mut Vec<NativeDiagnostic>,
+    ) where
+        F: FnMut(&str, Option<&ClassStub>) -> Option<Arc<ClassStub>>,
+    {
         match node.kind() {
-            "import_declaration" | "package_declaration" => continue,
+            "import_declaration" | "package_declaration" => return,
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "annotation_type_declaration"
+            | "record_declaration"
+            | "field_declaration"
+            | "local_variable_declaration" => {
+                if node_suppresses_deprecation(node, src) {
+                    return;
+                }
+            }
+            "method_declaration" | "constructor_declaration" => {
+                if node_suppresses_deprecation(node, src) {
+                    return;
+                }
+                let start = idx.byte_to_line_col(src, node.start_byte());
+                let enclosing = find_enclosing_class(file, start).or(primary_cls);
+                let mut merged_locals = local_types.clone();
+                merged_locals.extend(collect_method_local_types(
+                    node,
+                    src,
+                    enclosing,
+                    resolve_cached,
+                ));
+                for i in 0..node.child_count() {
+                    if let Some(ch) = node.child(i) {
+                        visit(
+                            ch,
+                            index,
+                            file,
+                            primary_cls,
+                            src,
+                            idx,
+                            field_type_map,
+                            &merged_locals,
+                            resolve_cached,
+                            out,
+                        );
+                    }
+                }
+                return;
+            }
             "type_identifier" => {
                 let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
-                // Do not warn on the declaration name of a deprecated class itself or a type parameter
                 if matches!(
                     parent_kind,
                     "class_declaration"
@@ -282,17 +415,17 @@ fn collect_deprecation_diagnostics(
                         | "record_declaration"
                         | "type_parameter"
                 ) {
-                    continue;
+                    return;
                 }
                 if let Ok(name) = node.utf8_text(src.as_bytes()) {
                     if name.len() <= 1 || name == "var" {
-                        continue;
+                        return;
                     }
                     let start = idx.byte_to_line_col(src, node.start_byte());
                     let enclosing = find_enclosing_class(file, start).or(primary_cls);
                     if let Some(target) = resolve_cached(name, enclosing) {
                         if enclosing.is_some_and(|e| e.fqn == target.fqn) {
-                            continue;
+                            return;
                         }
                         if is_deprecated_class(&target) {
                             let end = idx.byte_to_line_col(src, node.end_byte());
@@ -310,27 +443,25 @@ fn collect_deprecation_diagnostics(
             "method_invocation" => {
                 if let Some(name_n) = node.child_by_field_name("name") {
                     if let Ok(mname) = name_n.utf8_text(src.as_bytes()) {
+                        let start = idx.byte_to_line_col(src, node.start_byte());
+                        let enclosing = find_enclosing_class(file, start).or(primary_cls);
                         let recv_cls = if let Some(obj) = node.child_by_field_name("object") {
                             let obj_text = obj.utf8_text(src.as_bytes()).unwrap_or("").trim();
                             if obj_text == "this" {
-                                let start = idx.byte_to_line_col(src, node.start_byte());
-                                find_enclosing_class(file, start)
-                                    .and_then(|c| index.get_class(&c.fqn))
+                                enclosing.and_then(|c| index.get_class(&c.fqn))
+                            } else if let Some(lc) = local_types.get(obj_text) {
+                                Some(lc.clone())
                             } else if let Some(fc) = field_type_map.get(obj_text) {
                                 Some(fc.clone())
                             } else if obj.kind() == "identifier"
                                 && obj_text.chars().next().is_some_and(|c| c.is_uppercase())
                             {
-                                let start = idx.byte_to_line_col(src, node.start_byte());
-                                let enclosing = find_enclosing_class(file, start).or(primary_cls);
                                 resolve_cached(obj_text, enclosing)
                             } else {
                                 None
                             }
                         } else {
-                            let start = idx.byte_to_line_col(src, node.start_byte());
-                            find_enclosing_class(file, start)
-                                .and_then(|c| index.get_class(&c.fqn))
+                            enclosing.and_then(|c| index.get_class(&c.fqn))
                         };
 
                         if let Some(rc) = recv_cls {
@@ -342,10 +473,10 @@ fn collect_deprecation_diagnostics(
                                     )
                             });
                             if deprecated_method {
-                                let start = idx.byte_to_line_col(src, name_n.start_byte());
-                                let end = idx.byte_to_line_col(src, name_n.end_byte());
+                                let mstart = idx.byte_to_line_col(src, name_n.start_byte());
+                                let mend = idx.byte_to_line_col(src, name_n.end_byte());
                                 out.push(NativeDiagnostic {
-                                    range: TextRange::new(start, end),
+                                    range: TextRange::new(mstart, mend),
                                     severity: NativeSeverity::Warning,
                                     message: format!(
                                         "`{}.{mname}()` is deprecated",
@@ -359,15 +490,86 @@ fn collect_deprecation_diagnostics(
                     }
                 }
             }
+            "field_access" => {
+                if let (Some(obj), Some(field_n)) = (
+                    node.child_by_field_name("object"),
+                    node.child_by_field_name("field"),
+                ) {
+                    if let Ok(fname) = field_n.utf8_text(src.as_bytes()) {
+                        let start = idx.byte_to_line_col(src, node.start_byte());
+                        let enclosing = find_enclosing_class(file, start).or(primary_cls);
+                        let obj_text = obj.utf8_text(src.as_bytes()).unwrap_or("").trim();
+                        let recv_cls = if obj_text == "this" {
+                            enclosing.and_then(|c| index.get_class(&c.fqn))
+                        } else if let Some(lc) = local_types.get(obj_text) {
+                            Some(lc.clone())
+                        } else if let Some(fc) = field_type_map.get(obj_text) {
+                            Some(fc.clone())
+                        } else if obj.kind() == "identifier"
+                            && obj_text.chars().next().is_some_and(|c| c.is_uppercase())
+                        {
+                            resolve_cached(obj_text, enclosing)
+                        } else {
+                            None
+                        };
+
+                        if let Some(rc) = recv_cls {
+                            let deprecated_field = rc.fields.iter().any(|f| {
+                                f.name == fname
+                                    && has_deprecated_annotation(
+                                        &f.annotations,
+                                        f.javadoc.as_deref(),
+                                    )
+                            });
+                            if deprecated_field {
+                                let fstart = idx.byte_to_line_col(src, field_n.start_byte());
+                                let fend = idx.byte_to_line_col(src, field_n.end_byte());
+                                out.push(NativeDiagnostic {
+                                    range: TextRange::new(fstart, fend),
+                                    severity: NativeSeverity::Warning,
+                                    message: format!("`{}.{fname}` is deprecated", rc.simple_name),
+                                    source: "java-analyzer",
+                                    tags: vec![NativeDiagnosticTag::Deprecated],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
 
-        for i in (0..node.child_count()).rev() {
+        for i in 0..node.child_count() {
             if let Some(ch) = node.child(i) {
-                stack.push(ch);
+                visit(
+                    ch,
+                    index,
+                    file,
+                    primary_cls,
+                    src,
+                    idx,
+                    field_type_map,
+                    local_types,
+                    resolve_cached,
+                    out,
+                );
             }
         }
     }
+
+    let empty_locals = HashMap::new();
+    visit(
+        tree.root_node(),
+        index,
+        file,
+        primary_cls,
+        src,
+        &idx,
+        &field_type_map,
+        &empty_locals,
+        &mut resolve_cached,
+        out,
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -351,14 +351,26 @@ public class ImportCheck {
         "same-package import should be flagged redundant: {imp_diags:?}"
     );
 
-    // 2b. Native diagnostics with index catches `@Deprecated` class usage immediately
+    // 2b. Native diagnostics with index catches `@Deprecated` class, param/local method, field usages and respects @SuppressWarnings("deprecation")
     let dep_iface_path = PathBuf::from("/ws/src/main/java/com/demo/OldService.java");
-    let dep_iface_code = "package com.demo;\n@Deprecated\npublic interface OldService {\n    @Deprecated\n    void oldRun();\n}\n";
+    let dep_iface_code = "package com.demo;\n@Deprecated\npublic interface OldService {\n    @Deprecated\n    String OLD_KEY = \"k\";\n    @Deprecated\n    void oldRun();\n}\n";
     let dep_iface_tree = parse_java(dep_iface_code).unwrap();
     index.update_file(extract_file_stub(&dep_iface_path, dep_iface_code, &dep_iface_tree, true));
 
     let dep_use_path = PathBuf::from("/ws/src/main/java/com/demo/UseOld.java");
-    let dep_use_code = "package com.demo;\npublic class UseOld {\n    private OldService oldService;\n    void f() { oldService.oldRun(); }\n}\n";
+    let dep_use_code = r#"package com.demo;
+public class UseOld {
+    private OldService oldService;
+    void f(OldService paramSvc) {
+        paramSvc.oldRun();
+        String k = OldService.OLD_KEY;
+    }
+    @SuppressWarnings("deprecation")
+    void suppressed(OldService paramSvc) {
+        paramSvc.oldRun();
+    }
+}
+"#;
     let dep_use_tree = parse_java(dep_use_code).unwrap();
     let dep_use_stub = extract_file_stub(&dep_use_path, dep_use_code, &dep_use_tree, true);
     let dep_diags = compute_native_diagnostics_with_index(
@@ -374,10 +386,20 @@ public class ImportCheck {
         "expected @Deprecated class diagnostic on field type: {dep_diags:?}"
     );
     assert!(
-        dep_diags.iter().any(|d| d.range.start.line == 3
+        dep_diags.iter().any(|d| d.range.start.line == 4
             && d.message.contains("oldRun")
             && d.tags.contains(&NativeDiagnosticTag::Deprecated)),
-        "expected @Deprecated method diagnostic on call: {dep_diags:?}"
+        "expected @Deprecated method diagnostic on parameter call: {dep_diags:?}"
+    );
+    assert!(
+        dep_diags.iter().any(|d| d.range.start.line == 5
+            && d.message.contains("OLD_KEY")
+            && d.tags.contains(&NativeDiagnosticTag::Deprecated)),
+        "expected @Deprecated field diagnostic on constant access: {dep_diags:?}"
+    );
+    assert!(
+        !dep_diags.iter().any(|d| d.range.start.line >= 7),
+        "@SuppressWarnings(\"deprecation\") should suppress diagnostics inside suppressed(): {dep_diags:?}"
     );
 
     // 3. Code Actions on `Map` (line 16 col 9): offers `Import 'java.util.Map'`, `Organize Imports`, `Implement 2 missing method(s)`

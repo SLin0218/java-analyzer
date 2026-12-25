@@ -21,7 +21,7 @@ use std::time::UNIX_EPOCH;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SCHEMA_VERSION: u32 = 3;
 
 /// Tiny in-memory header for an external JDK/JAR class (~150 bytes).
 #[derive(Debug, Clone, Serialize, Deserialize)]
